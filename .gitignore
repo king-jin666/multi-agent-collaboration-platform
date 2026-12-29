@@ -1,0 +1,37 @@
+# Local/runtime files
+*.log
+daemon.pid
+*.pid
+.mcp.json
+_mcp/mcp.json
+.git.corrupt/
+.git.corrupt
+ProjectSource/.git.corrupt/
+ProjectSource/.git.corrupt
+
+# Editor and machine-local settings
+.cursor/
+.trae/
+
+# Generated build/probe output
+_doc_build/
+_e2e_probe/
+ProjectSource/_hash_inputs/
+ProjectSource/_hash_payloads.json
+ProjectSource/_pending_t1_build
+ProjectSource/_run_build_only.js
+ProjectSource/_run_t1.bat
+ProjectSource/_t1_git_ops.py
+ProjectSource/_t1_offline_build.py
+ProjectSource/_build_git_t1.py
+ProjectSource/_build_t1_commit.js
+ProjectSource/_build_t1_commit.py
+ProjectSource/_materialize_git_t1.py
+
+# Workspace-only agent state
+Agents/
+skills/
+
+# Python caches
+__pycache__/
+*.pyc
