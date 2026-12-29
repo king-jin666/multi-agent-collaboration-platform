@@ -400,6 +400,48 @@ test('auto-dispatch can retry a task whose dispatch lease expired', async t => {
     )
   })`);
 
+  const calls = await evaluate(client, `(async () => {
+    const calls=[];
+    App.http.online=true;
+    App.wb={config:{},wbs:{tasks:[{id:'T1',name:'骨架',deps:[]}]},
+      agents:{agents:[{id:'codex',name:'Codex'}],assignment:{T1:'codex'}},
+      states:{codex:{status:'working',currentTask:'T1'}}, results:{},
+      taskStates:{T1:{status:'dispatched',leaseUntil:'2020-01-01T00:00:00Z'}}};
+    App.projDir={}; App.bridgeRoot='F:/Test';
+    pollOnce=()=>{}; toast=()=>{};
+    dispatchExecuteCore=async id=>{calls.push(id);};
+    maybeAutoDispatch(); maybeAutoDispatch();
+    await new Promise(r=>setTimeout(r,100));
+    App.wb.taskStates.T1={status:'failed',updatedAt:'2020-01-01T00:00:00Z'};
+    App.wb.states.codex.status='idle';App.dispatchAt={};
+    maybeAutoDispatch();
+    App.autoDispatch=false;
+    await dispatchExecute('T2','codex',{automatic:true});
+    await new Promise(r=>setTimeout(r,100));
+    return calls;
+  })()`);
+  assert.deepEqual(calls, ['T1']);
+  const recovered = await evaluate(client, `(async () => {
+    const ds = App.wb.taskStates.T1 = {status:'working',agent:'codex',
+      dispatchedAt:'2020-01-01T00:00:00Z',leaseUntil:'2020-01-01T00:05:00Z'};
+    const state = App.wb.states.codex = {status:'done',taskStates:{T1:'done'},updatedAt:'2019-12-31T23:59:00Z'};
+    let writes=0;
+    writeTaskState=async()=>{writes++;};
+    fsReadText=async()=>App.wb.handoffs.T1?'T1 交接单':'';
+    App.wb.handoffs={T1:true};
+    await reconcileTaskCompletionRecords();
+    state.updatedAt='2020-01-01T00:03:00Z';
+    App.wb.handoffs.T1=false;
+    await reconcileTaskCompletionRecords();
+    const before=writes;
+    App.wb.handoffs.T1=true;
+    await reconcileTaskCompletionRecords();
+    await auditTaskCompletionEvidence();
+    await auditTaskCompletionEvidence();
+    const {status,resultRel}=App.wb.taskStates.T1;
+    return {before,writes,status,resultRel};
+  })()`);
+  assert.deepEqual(recovered,{before:0,writes:2,status:'done',resultRel:'exchange/handoff/T1.md'});
   assert.deepEqual(outcome, {
     expired: true,
     activeLease: false,
@@ -1696,7 +1738,7 @@ test('project runtime verification executes real build and launch checks', async
   delete require.cache[require.resolve('../bridge_server.js')];
   const bridge = require('../bridge_server.js');
   assert.equal(typeof bridge.verifyProjectRuntime, 'function');
-  assert.equal(bridge.VERSION, 9);
+  assert.equal(bridge.VERSION, 10);
   assert.ok(bridge.CLI_SPECS.codex.args.includes('workspace-write'));
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'createtask-runtime-test-'));
@@ -1713,7 +1755,7 @@ test('project runtime verification executes real build and launch checks', async
   });
 
   const manifestPath = path.join(runtimeDir, 'run.json');
-  fs.writeFileSync(manifestPath, JSON.stringify({
+  fs.writeFileSync(manifestPath, '\uFEFF' + JSON.stringify({
     build: {
       program: process.execPath,
       args: ['-e', "require('fs').writeFileSync('Release/entry.txt','ok')"],
@@ -1744,7 +1786,7 @@ test('project runtime verification executes real build and launch checks', async
   try { process.kill(started.result.pid); } catch (error) {}
   await delay(200);
 
-  const failedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const failedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').trim());
   failedManifest.build.args = ['-e', 'process.exit(7)'];
   fs.writeFileSync(manifestPath, JSON.stringify(failedManifest, null, 2));
   const failure = await bridge.verifyProjectRuntime(root);
@@ -1818,10 +1860,49 @@ test('bridge retries a transient CLI version probe before rejecting the call', a
   assert.equal(outcome.result, 'fake-response');
 });
 
+test('execute locks task and agent independently and reaps orphan processes', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ct-job-'));
+  const cli = path.join(root, 'fake.cmd');
+  const previous = process.env.CREATETASK_CLI_CODEX;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CREATETASK_CLI_CODEX;
+    else process.env.CREATETASK_CLI_CODEX = previous;
+    delete require.cache[require.resolve('../bridge_server.js')];
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  fs.writeFileSync(cli, '@echo off\r\n"' + process.execPath + '" worker.js\r\n');
+  fs.writeFileSync(path.join(root, 'worker.js'), `
+    const child = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)'], {stdio:'ignore'});
+    child.unref();
+    console.log(process.env.DOTNET_PROCESSOR_COUNT,process.env.MSBUILDDISABLENODEREUSE,child.pid);
+    if(require('fs').readFileSync(0,'utf8')==='hang') setTimeout(()=>{},30000);
+  `);
+  process.env.CREATETASK_CLI_CODEX = cli;
+  delete require.cache[require.resolve('../bridge_server.js')];
+  const { runAgent, server } = require('../bridge_server.js');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const req = { mode:'execute', taskId:'T1', agent:'codex', workDir:root, prompt:'hang', timeoutSec:6 };
+  const first = runAgent(req);
+  assert.equal((await runAgent({...req,agent:'cursor',workDir:root.toUpperCase()})).busy, true);
+  assert.equal((await runAgent({...req,taskId:'T2'})).busy, true);
+  assert.match((await first).error, /timeout/);
+  const response = await fetch('http://127.0.0.1:'+server.address().port+'/call', {
+    method: 'POST', body: JSON.stringify({...req,prompt:'ok',timeoutSec:15})
+  });
+  assert.equal(response.headers.get('transfer-encoding'),'chunked');
+  const result = await response.json();
+  assert.equal(result.ok, true, result.error);
+  assert.match(result.result, /^1 1 [0-9]+$/);
+  await delay(300);
+  assert.throws(() => process.kill(Number(result.result.split(' ')[2]), 0), {code:'ESRCH'});
+});
+
 test('bridge upgrade helpers detect stale and current protocol versions', () => {
   delete require.cache[require.resolve('../bridge_upgrade.js')];
   const upgrade = require('../bridge_upgrade.js');
-  assert.equal(upgrade.expectedBridgeVersion(), 9);
+  assert.equal(upgrade.expectedBridgeVersion(), 10);
+  assert.equal(upgrade.needsUpgrade({ server: 'createtask-bridge', version: 9 }, 10), true);
   assert.equal(upgrade.needsUpgrade({ server: 'createtask-bridge', version: 7 }, 9), true);
   assert.equal(upgrade.needsUpgrade({ server: 'createtask-bridge', version: 8 }, 9), true);
   assert.equal(upgrade.needsUpgrade({ server: 'createtask-bridge', version: 9 }, 9), false);
@@ -2120,7 +2201,7 @@ test('cli dispatch uses configured timeout and stays single-task', async t => {
     defaultTimeout: executeTimeoutSec({ config: {} }),
     configuredTimeout: executeTimeoutSec({ config: { executeTimeoutSec: 420 } }),
     chainNote: cliContinueNote('codex'),
-    buildConcurrencyGuard: document.documentElement.innerHTML.includes('--maxcpucount:4')
+    buildConcurrencyGuard: document.documentElement.innerHTML.includes('dotnet build -m:1')
   })`);
 
   assert.deepEqual(outcome, {

@@ -1,5 +1,5 @@
 /*
- * bridge_server.js — CreateTask 本地 HTTP+SSE 桥接服务（v9）
+ * bridge_server.js — CreateTask 本地 HTTP+SSE 桥接服务（v10）
  * 零 npm 依赖，仅用 Node 内置模块；只绑定 127.0.0.1，不对外网暴露。
  *
  * v6 重点（真实完成门禁 + CLI 无人值守对接）：
@@ -10,7 +10,7 @@
  *   - 强制 workDir：所有 chat/decompose/execute 调用必须带项目根绝对路径，
  *     避免 Agent 在桥接服务目录（CreateTask）里读不到 AGENTS.md、改错仓库。
  *   - /resolve：按项目文件夹名自动在桌面/文档/盘符常见位置找到项目根，免手工填写路径。
- *   - 超时按进程树结束（taskkill /T），避免 cmd/node 包装进程残留。
+ *   - Windows 执行任务由 windows_job.js 限制并回收整组子进程。
  *   - grok 用 --prompt-file 传递长提示词，避免 Windows 命令行长度/引号问题。
  *   - project-verify/project-start 执行受控构建、Release 和启动验证。
  *
@@ -31,7 +31,7 @@ const os = require('os');
 
 const HOST = '127.0.0.1';
 const PORT = 8765;
-const VERSION = 9;
+const VERSION = 10;
 const LOCAL = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 
 /* 说明：历史的一次性 T1 构建钩子已移除。
@@ -339,7 +339,33 @@ function classifyFailure(text) {
   return 'cli';
 }
 
-function runAgent(req) {
+const activeExecutions = new Set();
+async function runAgent(req) {
+  if (req.mode !== 'execute' || !req.workDir) return runAgentCli(req);
+  let dir;
+  try { dir = fs.realpathSync(req.workDir); }
+  catch (error) { return { ok: false, error: 'workDir inaccessible: ' + error.message }; }
+  const root = process.platform === 'win32' ? dir.toLowerCase() : dir;
+  const keys = [root + '\0agent:' + req.agent];
+  if (req.taskId) keys.push(root + '\0task:' + String(req.taskId).toLowerCase());
+  if (keys.some(k => activeExecutions.has(k))) {
+    return { ok: false, busy: true, error: '该项目的任务或 Agent 正在执行，已阻止重复派发' };
+  }
+  keys.forEach(k => activeExecutions.add(k));
+  try { return await runAgentCli(req); }
+  finally { keys.forEach(k => activeExecutions.delete(k)); }
+}
+
+function spawnBuildJob(command, args, options) {
+  if (process.platform !== 'win32') return spawn(command, args, options);
+  const env = { ...process.env, ...options.env, DOTNET_PROCESSOR_COUNT: '1',
+    MSBUILDDISABLENODEREUSE: '1', MSBUILDUSESERVER: '0',
+    BuildInParallel: 'false', RestoreBuildInParallel: 'false', UseSharedCompilation: 'false' };
+  return spawn(process.execPath, [path.join(__dirname, 'windows_job.js'), String(!!options.shell), command, ...args],
+    { ...options, env, shell: false });
+}
+
+function runAgentCli(req) {
   return new Promise(async resolve => {
     const mode = req.mode || 'chat';
     const prompt = String(req.prompt || '');
@@ -395,7 +421,8 @@ function runAgent(req) {
 
     let child;
     try {
-      child = spawn(launch.command, args, {
+      const start = mode === 'execute' ? spawnBuildJob : spawn;
+      child = start(launch.command, args, {
         cwd: wd,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -422,15 +449,22 @@ function runAgent(req) {
       if (promptFile) { try { fs.unlinkSync(promptFile); } catch (_) {} }
       resolve(obj);
     };
+    let timedOut = false;
     const timer = setTimeout(() => {
-      killTree(child);
-      finish({ ok: false, error: 'Agent call timeout (> ' + Math.round(timeoutMs / 1000) + 's)；已结束该进程树' });
+      timedOut = true;
+      if (mode === 'execute' && process.platform === 'win32') child.kill();
+      else {
+        killTree(child);
+        finish({ ok: false, error: 'Agent call timeout (> ' + Math.round(timeoutMs / 1000) + 's)' });
+      }
     }, timeoutMs);
 
+    child.stdin.on('error', () => {}); // An early CLI exit closes stdin before the prompt is flushed.
     child.stdout.on('data', d => { out += d.toString('utf8'); });
     child.stderr.on('data', d => { err += d.toString('utf8'); });
     child.on('error', e => finish({ ok: false, error: 'spawn error for ' + launch.command + ': ' + e.message }));
     child.on('close', code => {
+      if (timedOut) return finish({ ok: false, error: 'Agent call timeout (> ' + Math.round(timeoutMs / 1000) + 's)' });
       const text = out.trim();
       if (code !== 0 && !text) {
         const detail = (err || '').trim().slice(-2000) || ('exit ' + code);
@@ -581,7 +615,7 @@ function loadRuntimeManifest(rootArg){
   const file=path.join(dir,'run.json');
   if(!fs.existsSync(file)) throw new Error('运行清单缺失：'+file);
   let manifest;
-  try{ manifest=JSON.parse(fs.readFileSync(file,'utf8')); }
+  try{ manifest=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')); }
   catch(e){ throw new Error('运行清单不是有效 JSON：'+e.message); }
   if(!manifest||typeof manifest!=='object') throw new Error('运行清单格式错误');
   if(!manifest.build||typeof manifest.build.program!=='string'||!manifest.build.program.trim()) throw new Error('运行清单缺少 build.program');
@@ -612,7 +646,8 @@ function runRuntimeBuild(spec,timeoutSec){
     const launch=runtimeCommandSpec(spec.program,spec.args);
     let child;
     try{
-      child=spawn(launch.command,launch.args,{cwd:spec.cwd,shell:launch.shell,windowsHide:true,stdio:['ignore','pipe','pipe']});
+      const start=/^(dotnet|msbuild)(\.exe)?$/i.test(path.basename(launch.command))?spawnBuildJob:spawn;
+      child=start(launch.command,launch.args,{cwd:spec.cwd,shell:launch.shell,windowsHide:true,stdio:['ignore','pipe','pipe']});
     }catch(e){ return resolve({ok:false,error:'spawn failed: '+e.message,output:''}); }
     let out='',err='',settled=false;
     const finish=(obj)=>{ if(settled) return; settled=true; clearTimeout(timer); resolve(obj); };
@@ -819,6 +854,14 @@ const server = http.createServer(async (req, res) => {
       catch (e) { return sendJson(res, 400, { ok: false, error: 'bad json' }); }
       const id = r.id || ('h' + Date.now());
       const mode = r.mode || 'chat';
+      // Leading JSON whitespace keeps long builds alive through HTTP idle timeouts.
+      let heartbeat;
+      if (mode === 'execute') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.flushHeaders();
+        heartbeat = setInterval(() => res.write(' '), 30000);
+        res.once('close', () => clearInterval(heartbeat));
+      }
       broadcast({ type: 'started', id, mode, agent: r.agent || '', ts: new Date().toISOString() });
       let outcome;
       try {
@@ -829,9 +872,12 @@ const server = http.createServer(async (req, res) => {
         else if (mode === 'project-start') outcome = await startProjectRuntime(r.root || r.workDir);
         else outcome = await runAgent(r);
       } catch (e) { outcome = { ok: false, error: String(e && e.message || e) }; }
-      const resp = { id, ok: outcome.ok, agent: r.agent || '', mode, result: outcome.result, error: outcome.error, exitCode: outcome.exitCode, stderr: outcome.stderr, at: new Date().toISOString() };
+      const resp = { id, ok: outcome.ok, busy: outcome.busy, agent: r.agent || '', mode, result: outcome.result, error: outcome.error, exitCode: outcome.exitCode, stderr: outcome.stderr, at: new Date().toISOString() };
       broadcast({ type: outcome.ok ? 'done' : 'error', id, mode, agent: r.agent || '', ok: outcome.ok, ts: resp.at });
-      sendJson(res, 200, resp);
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        if (!res.destroyed) res.end(JSON.stringify(resp));
+      } else sendJson(res, 200, resp);
     });
     return;
   }

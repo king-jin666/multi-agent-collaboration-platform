@@ -2556,7 +2556,7 @@ function bindAgentDetect(){
 /* 本地桥接是否在线（HTTP 服务或文件守护任一在线即可） */
 function bridgeOnline(){ return !!(App.bridge&&App.bridge.running)||!!(App.http&&App.http.online&&!App.http.outdated); }
 const HTTP_BASE='http://127.0.0.1:8765';
-const BRIDGE_MIN_VERSION=6;
+const BRIDGE_MIN_VERSION=10;
 function isAbsWinPath(p){ return /^[A-Za-z]:[\\/]/.test(String(p||'')); }
 /* 项目根绝对路径：浏览器拿不到，优先用已记录值；否则让桥接按项目文件夹名自动解析 */
 async function resolveWorkDir(){
@@ -2640,23 +2640,24 @@ async function bridgeCall(agent,mode,prompt,timeoutSec,extra){
       if(extra) Object.keys(extra).forEach(k=>{ payload[k]=extra[k]; });
       const ctrl=new AbortController();
       const timer=setTimeout(()=>ctrl.abort(),((timeoutSec||240)+10)*1000);
-      const resp=await fetch(HTTP_BASE+'/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
-      clearTimeout(timer);
-      if(!resp.ok) throw new Error('HTTP '+resp.status);
-      const data=await resp.json();
-      if(data.ok) return data;
-      throw new Error(data.error||'bridge http error');
+      try{
+        const resp=await fetch(HTTP_BASE+'/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ctrl.signal});
+        if(!resp.ok) throw new Error('HTTP '+resp.status);
+        const data=await resp.json();
+        if(data.ok||(mode==='execute'&&data.busy)) return data;
+        throw new Error(data.error||'bridge http error');
+      }finally{ clearTimeout(timer); }
     }catch(e){
       // HTTP 失败：只有"连接不可达"才回退文件协议。
       // 超时/中止不回退——否则同一个请求会在文件通道上再等一整轮，总耗时直接翻倍（300s → 620s）。
       if(e&&(e.name==='AbortError'||/timeout|超时/i.test(String((e&&e.message)||'')))) throw e;
       // 执行请求只能在已完成 HTTP 健康检查的桥接上运行；旧 status.json 可能仍显示 running，
       // 但对应文件守护早已退出，回退过去只会把任务永久卡在 dispatched。
-      if(mode==='execute'||mode==='project-verify'||mode==='project-start') throw new Error('本地桥接连接中断：'+(e&&e.message||e)+'；项目验证与启动必须使用新版 HTTP 桥接');
+      if(mode==='execute'||mode==='project-verify'||mode==='project-start') throw new Error('本地桥接调用失败：'+(e&&e.message||e));
       if(!(App.bridge&&App.bridge.running)) throw e;
     }
   }
-  if(mode==='project-verify'||mode==='project-start') throw new Error('项目验证与启动需要新版 HTTP 桥接在线，请先启动 start_server.bat');
+  if(mode==='execute'||mode==='project-verify'||mode==='project-start') throw new Error('执行任务和项目验证需要新版 HTTP 桥接在线，请先启动 start_server.bat');
   return bridgeCallFile(agent,mode,prompt,timeoutSec,extra);
 }
 /* 文件协议回退：写 _bridge/req_*.json，由 PS 守护轮询应答 */
@@ -5386,10 +5387,11 @@ function maybeAutoDispatch(){
     if(ds&&(ds.status==='dispatched'||ds.status==='working')&&!staleDispatch) return;
     if(ds&&ds.status==='blocked'&&!resumed) return;
     const dispCooldown=schedNum(wb,'dispatchCooldownMs',SCHED_DEFAULTS.dispatchCooldownMs,1000,600000);
-    if(ds&&ds.status==='failed'&&now-(Date.parse(ds.updatedAt||'')||0)<dispCooldown) return;
+    // 失败只走有次数上限和冷却期的恢复流程。
+    if((ds&&ds.status==='failed')||App.recoveryBusy[t.id]) return;
     if(now-(App.dispatchAt[t.id]||0)<dispCooldown) return;
     const ast=(wb.states||{})[aid]||{};
-    if(agentStateBlocksTask(ast,t.id,resumed)) return;
+    if(agentStateBlocksTask(ast,t.id,resumed)&&!(staleDispatch&&ast.status==='working')) return;
     chosen.add(aid);
     App.dispatchAt[t.id]=now;
     App.dispatchBusy[aid]=t.id;
@@ -6179,7 +6181,7 @@ async function evaluateTaskExecutionEvidence(t,agentState,output,exitCode){
   if(!hasHandoff){
     try{ const txt=await fsReadText(App.projDir,WF('exchange/handoff/'+t.id+'.md')); hasHandoff=!!String(txt||'').trim(); }catch(e){}
   }
-  if(!hasHandoff&&!agentDone) return {ok:false,reason:'缺少交接单和 Agent 完成状态',result:output};
+  if(!hasHandoff) return {ok:false,reason:'缺少任务交接单',result:output};
   return {ok:true,reason:agentDone?'Agent 已标记完成并具备交接证据':'交接单已落盘',result:output};
 }
 async function auditTaskCompletionEvidence(){
@@ -6218,7 +6220,14 @@ async function auditTaskCompletionEvidence(){
     }else if(handoffRequired(t,App.wb)&&!(App.wb.handoffs||{})[t.id]){
       invalidReason='缺少任务交接单';
     }
-    if(!invalidReason) continue;
+    if(!invalidReason){
+      if(ds.mode==='reconciled'&&!ds.resultRel&&App.wb.handoffs?.[t.id]){
+        const resultRel='exchange/handoff/'+t.id+'.md';
+        await writeTaskState(t.id,{resultRel});
+        ds.resultRel=resultRel;
+      }
+      continue;
+    }
     const now=new Date().toISOString();
     await writeTaskState(t.id,{status:'failed',finishedAt:now,note:invalidReason,completionInvalid:true});
     App.wb.taskStates[t.id]=Object.assign({},ds,{status:'failed',finishedAt:now,note:invalidReason,completionInvalid:true,updatedAt:now});
@@ -6307,14 +6316,22 @@ async function reconcileTaskCompletionRecords(){
   for(const t of wb.wbs.tasks){
     const st=taskState(t);
     const ds=(wb.taskStates||{})[t.id];
-    if(!needsDispatchReconcile(st,ds)) continue;
+    if(!ds) continue;
     const aid=((wb.agents&&wb.agents.assignment)||{})[t.id]||ds.agent||'';
     const ast=(wb.states&&wb.states[aid])||{};
+    if(!needsDispatchReconcile(st,ds)){
+      // 页面关闭后 CLI 可能仍交付成功，过期租约须先核实本轮证据。
+      if(!shouldRetryStaleDispatch(ds,Date.now(),App.dispatchInFlight.has(t.id))||
+         !(ast.taskStates&&ast.taskStates[t.id]==='done')||
+         !(Date.parse(ast.updatedAt)>=Date.parse(ds.dispatchedAt))||
+         !(await evaluateTaskExecutionEvidence(t,ast,'')).ok) continue;
+    }
     const nowIso=new Date().toISOString();
     const finishedAt=ast.updatedAt||ds.updatedAt||nowIso;
     const note='Agent 已上报完成，已自动同步派发记录';
-    await writeTaskState(t.id,{status:'done',agent:aid||ds.agent||'',mode:'reconciled',finishedAt:finishedAt,note:note});
-    wb.taskStates[t.id]=Object.assign({},ds,{status:'done',agent:aid||ds.agent||'',finishedAt:finishedAt,note:note,updatedAt:nowIso});
+    const completion={status:'done',agent:aid||ds.agent||'',mode:'reconciled',finishedAt,note};
+    await writeTaskState(t.id,completion);
+    wb.taskStates[t.id]=nextTaskState(ds,completion,nowIso);
   }
 }
 async function processFailedTestRepairs(){
@@ -6443,10 +6460,11 @@ function recoveryPrompt(taskId,agentId,errorText,evidence,availableAgents){
     '规则：只有测试结果明确通过且交接单和提交都存在时才能 mark_done；瞬时超时/桥接中断可 retry；同一 Agent 持续失败或能力不匹配可 reassign 给另一个可用 CLI；现有 Agent 能力确实不足时可 request_agent 提出新角色建议（agentId 用小写字母/数字/连字符，CreateTask 不会自动启用，需人工批准）；证据不足或高风险时 needs_human。';
 }
 async function runAutomaticRecovery(taskId,agentId,errorText,opts){
-  if(!App.projDir||!App.wb||App.autoRecover===false) return {handled:false,action:'disabled'};
+  if(!App.projDir||!App.wb||!App.autoDispatch||!App.running||App.autoRecover===false) return {handled:false,action:'disabled'};
   if(App.recoveryBusy[taskId]) return {handled:false,action:'busy'};
   const recoveryRel=WF('recovery/'+taskId+'.json');
   const previous=await fsReadJson(App.projDir,recoveryRel)||{};
+  if(App.recoveryBusy[taskId]) return {handled:false,action:'busy'};
   if(!canStartAutomaticRecovery(previous,Date.now())){
     if(!(opts&&opts.quiet)){
       toast(previous.attempts>=10
@@ -6541,10 +6559,10 @@ async function runAutomaticRecovery(taskId,agentId,errorText,opts){
   }
 }
 function maybeAutoRecoverFailedTasks(){
-  if(!App.autoRecover||!App.wb||!App.projDir) return;
+  if(!App.autoDispatch||!App.running||!App.autoRecover||!App.wb||!App.projDir) return;
   const now=Date.now();
   for(const [taskId,ds] of Object.entries(App.wb.taskStates||{})){
-    if(!ds||ds.status!=='failed'||App.recoveryBusy[taskId]||App.dispatchBusy[ds.agent]) continue;
+    if(!ds||ds.status!=='failed'||App.dispatchInFlight.has(taskId)||App.recoveryBusy[taskId]||App.dispatchBusy[ds.agent]) continue;
     if(now-(Date.parse(ds.updatedAt||'')||0)<60000) continue;
     runAutomaticRecovery(taskId,ds.agent||((App.wb.agents&&App.wb.agents.assignment||{})[taskId])||'',ds.note||'任务执行失败',{quiet:true}).catch(()=>{});
   }
@@ -6591,41 +6609,20 @@ async function openDispatch(taskId){
     }else await dispatchCard(taskId,agentId);
   };
 }
-async function acquireDispatchLock(taskId){
-  if(!App.projDir) return true;
-  const rel=WF('state/task/.dispatch.lock');
-  try{
-    const old=await fsReadJson(App.projDir,rel);
-    if(old&&old.taskId!==taskId&&Date.now()-Date.parse(old.at||'')<5*60*1000) return false;
-  }catch(e){}
-  await fsWriteJson(App.projDir,rel,{taskId:taskId,at:new Date().toISOString()});
-  return true;
-}
-async function releaseDispatchLock(taskId){
-  if(!App.projDir) return;
-  try{
-    const rel=WF('state/task/.dispatch.lock');
-    const cur=await fsReadJson(App.projDir,rel);
-    if(cur&&cur.taskId===taskId) await fsRemove(App.projDir,rel);
-  }catch(e){}
-}
-async function dispatchExecute(taskId, agentId, opts){
-  App.dispatchInFlight=App.dispatchInFlight||new Set();
-  if(App.dispatchInFlight.has(taskId)){
-    toast('任务 '+taskId+' 已在当前页面执行中，已阻止重复派发',false);
-    return;
-  }
+async function dispatchExecute(taskId, agentId, opts={}){
+  if(opts.automatic&&(!App.running||!App.autoDispatch)) return;
+  if(App.dispatchInFlight.has(taskId)) return;
   App.dispatchInFlight.add(taskId);
-  const lockOk=await acquireDispatchLock(taskId);
-  if(!lockOk){
-    App.dispatchInFlight.delete(taskId);
-    toast('任务 '+taskId+' 已在其他标签页派发中，已阻止重复派发',false);
-    return;
-  }
   try{
-    return await dispatchExecuteCore(taskId,agentId,opts||{});
+    const run=()=>dispatchExecuteCore(taskId,agentId,opts);
+    if(!navigator.locks) return await run();
+    const prefix='createtask:'+String(mcpRoot()||App.projName).toLowerCase()+':';
+    const lock=(name,fn)=>navigator.locks.request(prefix+name,{ifAvailable:true},held=>{
+      if(held) return fn();
+      toast('任务 '+taskId+' 或其 Agent 正在其他页面执行',false);
+    });
+    return await lock('task:'+taskId,()=>lock('agent:'+agentId,run));
   }finally{
-    await releaseDispatchLock(taskId);
     App.dispatchInFlight.delete(taskId);
   }
 }
@@ -6645,6 +6642,7 @@ async function dispatchExecuteCore(taskId, agentId, opts){
   }
   if(!wd){ toastAlert('无法派发 '+taskId+'：未确定项目根绝对路径','浏览器不能读取文件夹完整路径。请在弹窗中填写一次项目根目录（如 F:\\Desktop\\ServiceAgent），之后会自动记住，不再询问'); return; }
   const prevState=await fsReadJson(App.projDir,WF('state/task/'+taskId+'.json'))||((App.wb.taskStates||{})[taskId]||{});
+  if(opts.automatic&&(prevState.status==='done'||!App.autoDispatch||!App.running)) return;
   const leaseMs=Date.parse(prevState.leaseUntil||'')||0;
   if((prevState.status==='dispatched'||prevState.status==='working')&&leaseMs>Date.now()){
     toast('任务 '+taskId+' 已有有效执行租约（'+(prevState.claimedBy||prevState.agent||agentId)+'），已阻止重复派发',false);
@@ -6666,18 +6664,44 @@ async function dispatchExecuteCore(taskId, agentId, opts){
   }catch(e){}
   const repairText=repairInstructionText(taskId);
   const repairPrompt=repairText?'\n\n'+repairText:'';
-  const prompt='你是任务 '+taskId+' 的执行 Agent（agentId='+agentId+'）。当前目录就是项目根。\n\n请按协作约定执行以下任务单：\n\n'+card+repairPrompt+'\n\n执行要求：\n0. 全自动执行模式：不得向用户索要确认、不得等待人工输入；命名/结构/依赖/实现方案/构建或测试失败等常规问题一律自行决策并继续，把决定写入 state 日志；\n0.1 技术方案：以项目根 需求文档.md、AGENTS.md §0.1 与设计方案/开发方案的结论为准；不得擅自更换语言/框架/UI 库，不得并行维护第二套骨架；确需变更必须先按第 5 条 need_confirm；\n0.2 先读取任务单指定的 Skill。需要收集/评审需求时读 requirements-writing；方案、架构、接口、数据模型、ADR、WBS 与计划读 development-plan；实现、评审、测试、验收和发布读 development-delivery。\n0.3 Windows 高核机器上执行 .NET 构建或测试时，必须限制 MSBuild 并发，例如使用 dotnet build --maxcpucount:4 或 dotnet test --maxcpucount:4；不要启动并行构建命令。\n1. 先读 Agents/WorkFolder/AGENTS.md 了解协作约定与禁止改动区；\n2. 在 ProjectSource/ 工作：常规模式用分支 feat/'+taskId+'，快速模式（config.json quickMode=true）直接顺序提交主分支；无 git remote 时只做本地提交、不要尝试 push，汇报写“无远端，仅本地提交”，禁止写“无法执行远端推送”；\n3. 完成后在 .workspace/exchange/handoff/'+taskId+'.md 写交接单（含 commit 哈希、改动摘要、自测结果；快速模式非测试任务可省略）；构建、Release 打包与启动冒烟只在工程骨架和最终交付任务做，其他任务复用已验证产物；\n3.1 测试任务写轻量 .workspace/exchange/results/'+taskId+'.md，明确总数/通过/失败/跳过/通过率/结论即可，不必逐例表格；默认只跑定向用例（config.testScope=full 才全量回归），失败回流只重测失败用例、达到 fixRound 上限转人工；只有 0 失败、0 跳过、100% 通过才可完成；\n3.2 本次 CLI 派发只执行当前任务。完成本任务后立即结束本次调用，不得自动领取后续任务。\n4. 只有任务真实完成后才更新 .workspace/state/'+agentId+'.json（status=done、currentTask='+taskId+'、log 记录）；“未能/无法/只读/权限拒绝”必须报告 failed 或 blocked；无远端时仅本地提交属正常环境状态，不按失败上报；\n'+cliContinueNote(agentId)+'\n5. 仅当必须人工决策（不可逆/高风险操作或需求歧义）时：不执行该操作，把 state 置为 need_confirm 并写 needsConfirm{taskId, agent, question, options, reason, impact}，然后停止等待 .workspace/confirm/'+taskId+'.json，读取 decision 后继续。\n最后用 2~4 句话汇报：做了什么、产出位置、自测结果。'+resumeNote+maintPrompt;
+  const prompt='你是任务 '+taskId+' 的执行 Agent（agentId='+agentId+'）。当前目录就是项目根。\n\n请按协作约定执行以下任务单：\n\n'+card+repairPrompt+'\n\n执行要求：\n0. 全自动执行模式：不得向用户索要确认、不得等待人工输入；命名/结构/依赖/实现方案/构建或测试失败等常规问题一律自行决策并继续，把决定写入 state 日志；\n0.1 技术方案：以项目根 需求文档.md、AGENTS.md §0.1 与设计方案/开发方案的结论为准；不得擅自更换语言/框架/UI 库，不得并行维护第二套骨架；确需变更必须先按第 5 条 need_confirm；\n0.2 先读取任务单指定的 Skill。需要收集/评审需求时读 requirements-writing；方案、架构、接口、数据模型、ADR、WBS 与计划读 development-plan；实现、评审、测试、验收和发布读 development-delivery。\n0.3 Windows 上 .NET 还原、构建、测试和发布一律单节点串行，运行配置也要同步，禁止多节点重试。用 dotnet build -m:1 -p:BuildInParallel=false -p:RestoreBuildInParallel=false -p:UseSharedCompilation=false 或 dotnet test -m:1。保留 DOTNET_PROCESSOR_COUNT=1。\n1. 先读 Agents/WorkFolder/AGENTS.md 了解协作约定与禁止改动区；下文 .workspace/ 均指 Agents/WorkFolder/.workspace/，保留其他任务状态，不写 state/task/ 下的调度记录；\n2. 在 ProjectSource/ 工作：常规模式用分支 feat/'+taskId+'，快速模式（config.json quickMode=true）直接顺序提交主分支；无 git remote 时只做本地提交、不要尝试 push，汇报写“无远端，仅本地提交”，禁止写“无法执行远端推送”；\n3. 完成后在 .workspace/exchange/handoff/'+taskId+'.md 写交接单（含 commit 哈希、改动摘要、自测结果；快速模式非测试任务可省略）；构建、Release 打包与启动冒烟只在工程骨架和最终交付任务做，其他任务复用已验证产物；\n3.1 测试任务写轻量 .workspace/exchange/results/'+taskId+'.md，明确总数/通过/失败/跳过/通过率/结论即可，不必逐例表格；默认只跑定向用例（config.testScope=full 才全量回归），失败回流只重测失败用例、达到 fixRound 上限转人工；只有 0 失败、0 跳过、100% 通过才可完成；\n3.2 本次 CLI 派发只执行当前任务。完成本任务后立即结束本次调用，不得自动领取后续任务。\n4. 只有任务真实完成后才更新 .workspace/state/'+agentId+'.json（status=done、currentTask='+taskId+'、log 记录）；“未能/无法/只读/权限拒绝”必须报告 failed 或 blocked；无远端时仅本地提交属正常环境状态，不按失败上报；\n'+cliContinueNote(agentId)+'\n5. 仅当必须人工决策（不可逆/高风险操作或需求歧义）时：不执行该操作，把 state 置为 need_confirm 并写 needsConfirm{taskId, agent, question, options, reason, impact}，然后停止等待 .workspace/confirm/'+taskId+'.json，读取 decision 后继续。\n最后用 2~4 句话汇报：做了什么、产出位置、自测结果。'+resumeNote+maintPrompt;
   const finalPrompt=prompt;
-  await writeTaskState(taskId,{status:'dispatched', agent:agentId, mode:'execute', dispatchedAt:new Date().toISOString(), note:'已派发（CLI 自动执行）'});
+  const dispatchedAt=new Date().toISOString();
+  const project=App.projDir;
+  await writeTaskState(taskId,{status:'dispatched', agent:agentId, mode:'execute', dispatchedAt, note:'已派发（CLI 自动执行）'});
   toast('已派发 '+taskId+' → '+agentNameById(agentId)+' 自动执行中…',true);
   pollOnce();
+  let heartbeat=Promise.resolve();
   const leaseHeartbeat=setInterval(()=>{
-    writeTaskState(taskId,{status:'working',agent:agentId,mode:'execute',note:'CLI 执行中，租约自动续期'}).catch(()=>{});
+    heartbeat=heartbeat.then(async()=>{
+      const current=await fsReadJson(project,WF('state/task/'+taskId+'.json'));
+      if(App.projDir===project&&current&&current.dispatchedAt===dispatchedAt&&['dispatched','working'].includes(current.status)){
+        await writeTaskState(taskId,{...current,status:'working',note:'CLI 执行中，租约自动续期'});
+      }
+    }).catch(()=>{});
   },schedNum(App.wb,'heartbeatMs',SCHED_DEFAULTS.heartbeatMs,5000,300000));
   try{
     const execTimeout=executeTimeoutSec(App.wb);
     toast('已派发 '+taskId+'，本次最长等待 '+Math.round(execTimeout/60)+' 分钟；完成后自动进入验收',true);
-    const resp=await bridgeCall(agentId,'execute',finalPrompt,execTimeout);
+    let resp;
+    try{
+      resp=await bridgeCall(agentId,'execute',finalPrompt,execTimeout,{taskId,workDir:wd});
+    }finally{
+      // 先排空续租写入，避免覆盖最终状态或自动恢复的记录。
+      clearInterval(leaseHeartbeat);
+      await heartbeat;
+    }
+    if(App.projDir!==project) return;
+    if(resp&&resp.busy){
+      const rel=WF('state/task/'+taskId+'.json');
+      const current=await fsReadJson(project,rel);
+      if(current&&current.dispatchedAt===dispatchedAt&&current.status==='dispatched'){
+        if(prevState.status) await fsWriteJson(project,rel,prevState);
+        else await fsRemove(project,rel);
+      }
+      toast(resp.error,false);
+      return;
+    }
     const txt=resp&&resp.result?String(resp.result).trim():'';
     let agState=null; try{ agState=await fsReadJson(App.projDir,WF('state/'+agentId+'.json')); }catch(e){}
     const needConf=!!(agState&&((agState.status==='need_confirm'&&agState.currentTask===taskId)||(agState.taskStates&&agState.taskStates[taskId]==='need_confirm')));
@@ -6712,6 +6736,7 @@ async function dispatchExecuteCore(taskId, agentId, opts){
     });
     toast('任务 '+taskId+' 完成：'+evidence.reason+(txt?(' · '+txt.slice(0,50)+(txt.length>50?'…':'')):''),true);
   }catch(e){
+    if(App.projDir!==project) return;
     const errorText=String(e&&e.message||e||'unknown error');
     // 超时/中断不等于没做完：先核对 Agent 状态与交接单，已交付则记为完成，避免误标 failed 卡住进度
     let lateDone=false;
@@ -6742,8 +6767,6 @@ async function dispatchExecuteCore(taskId, agentId, opts){
         toastAlert('任务 '+taskId+' 派发/执行失败：'+errorText,'自动自愈已关闭。请在任务列表点「派发」重试，或开启自动恢复。');
       }
     }
-  }finally{
-    clearInterval(leaseHeartbeat);
   }
   pollOnce();
 }

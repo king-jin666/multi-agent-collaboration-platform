@@ -1,4 +1,4 @@
-# CreateTask 本地桥接 · HTTP+SSE 使用说明（v6）
+# CreateTask 本地桥接 · HTTP+SSE 使用说明（v10）
 
 本版把「向导 ↔ 本机 Agent」的对接做成**无人值守**：装一次常驻守护，之后打开页面自动连上；
 CLI 启动器解析、健康探测、项目根路径、失败回退都由系统自行处理，不再需要人工双击 bat 或手动填路径。
@@ -12,7 +12,7 @@ CLI 启动器解析、健康探测、项目根路径、失败回退都由系统�
 2. 守护每 2 秒请求 `GET /health`：
    - 端口空 → 拉起 `bridge_server.js`；
    - 端口通但 `/health` 连续 3 次失败 → 判定挂起，按进程树结束并重启；
-   - `/health` 返回版本 < 5 → 判定过旧，结束旧进程并重启；
+   - `/health` 返回的版本低于本地桥接源码版本时，守护程序会重启桥接；
    - 日志 `bridge_daemon.log` 超过 512KB 自动轮转。
 3. 以后打开向导：页面自己会在加载后 1.5 秒经 `createtask://start` 主动拉一次；离线时每 5 秒重试（带退避），恢复后自动重连，**无需刷新**。
    - 浏览器首次可能询问“是否打开 CreateTask Bridge”，勾选“始终允许”即可；之后不再询问。
@@ -21,19 +21,20 @@ CLI 启动器解析、健康探测、项目根路径、失败回退都由系统�
 
 ## 一、手动启动（备选）
 
-双击 **`start_server.bat`**，窗口显示 `CreateTask bridge server v6 listening on http://127.0.0.1:8765` 即成功（使用期间保持窗口开着）。
+双击 **`start_server.bat`**，窗口显示 `CreateTask bridge server v10 listening on http://127.0.0.1:8765` 即成功（使用期间保持窗口开着）。
 `restart_server.bat` 可在改代码后强制重启到最新版本。
 
 ## 二、CLI 对接与交付验证能力
 
-| 问题 | v6 处理 |
+| 问题 | v10 处理 |
 |---|---|
 | `cursor-agent.cmd` 运行时报 PowerShell 解析错误（它先跑自更新，读到写了一半的 `.ps1`） | 不再走 shim：直接定位 `versions/<最新版本>/node.exe` + `index.js` 启动 |
 | npm 的 `.cmd` 垫片在带空格路径/参数时容易出错 | 解析 `.cmd` 里的 `node_modules\...` 入口，用 `node + JS` 直接启动；解析不到才退回 shell |
 | 装了一个坏启动器也被当成“可用 CLI” | 启动时异步探测 `--version`（8 秒超时），`/health`、`/detect` 返回 `cliOk / cliVersion / cliError`；页面徽章显示「CLI 就绪 / CLI 异常」 |
 | Agent 在桥接目录里执行，读不到 `AGENTS.md`、改错仓库 | `chat/decompose/execute` 必须带 `workDir`（项目根绝对路径）；缺失直接报错，不再静默用 `process.cwd()` |
 | 浏览器拿不到文件夹绝对路径 | `/resolve?name=<项目文件夹名>` 在桌面/文档/下载/各盘符 BFS 查找带 `.workspace` 或 `Agents/WorkFolder/.workspace` 标记的目录，页面自动记住 |
-| 超时后残留 node/cmd 包装进程 | 超时用 `taskkill /PID <pid> /T /F` 结束整棵进程树 |
+| 重复派发 | 工作台通过 Web Locks 跨标签页互斥。桥接按项目路径和任务 ID、Agent ID 拒绝并发重复请求，返回 `busy: true`。失败任务按恢复策略重试。 |
+| MSBuild 节点堆积 | Windows 下每次 CLI 执行和直接调用 dotnet、MSBuild 的运行清单构建分别使用独立作业对象，最多 32 个进程，退出时回收子进程。默认单节点构建并关闭节点复用。 |
 | `grok` 长提示词超过命令行长度 | 写入临时文件并用 `--prompt-file` |
 | CLI 挂了但任务被标记失败 | 页面检测到 CLI 启动器异常时自动改走对应 GUI 通道；执行失败也会按 `isCliExecutionFailure` 自动回退 |
 
@@ -41,18 +42,18 @@ CLI 启动器解析、健康探测、项目根路径、失败回退都由系统�
 
 | 端点 | 方法 | 作用 |
 |---|---|---|
-| `/health` | GET | `{ok, server, version:6, pid, detected}`；`detected` 含 `kind/path/guiPath/cliOk/cliVersion/cliError` |
+| `/health` | GET | `{ok, server, version:10, pid, detected}`；`detected` 含 `kind/path/guiPath/cliOk/cliVersion/cliError` |
 | `/detect` | GET | 同步返回本机 Agent 检测结果（不重新探测版本） |
 | `/resolve?name=` | GET | 按项目文件夹名解析项目根绝对路径 |
-| `/call` | POST | `{id,agent,mode,prompt,timeoutSec,workDir,root,completionKey}`；mode：`detect/chat/decompose/execute/open/setup/project-verify/project-start` |
+| `/call` | POST | `{id,agent,taskId,mode,prompt,timeoutSec,workDir,root,completionKey}`；mode：`detect/chat/decompose/execute/open/setup/project-verify/project-start` |
 | `/stream` | GET(SSE) | `started/done/error` 生命周期事件 + 15 秒心跳 |
 
-`workDir` 对 `chat/decompose/execute` 必填；`root` 用于 `open/setup/project-verify/project-start`。项目验证会真实运行构建、检查 Release 入口并启动探测；人工启动会保留进程并写入 runtime 日志。
+`execute` 应传入 `taskId`。未传时桥接只能按项目和 Agent 去重。`workDir` 对 `chat/decompose/execute` 必填；`root` 用于 `open/setup/project-verify/project-start`。项目验证会真实运行构建、检查 Release 入口并启动探测；人工启动会保留进程并写入 runtime 日志。
 
-## 四、各 Agent 的 CLI 规格（v6）
+## 四、各 Agent 的 CLI 规格（v10）
 
 - `claude`：`claude -p --dangerously-skip-permissions --output-format text`（提示词走 stdin）
-- `codex`：`codex exec --skip-git-repo-check --color never`（提示词走 stdin）
+- `codex`：`codex exec --skip-git-repo-check --sandbox workspace-write --color never`（提示词走 stdin）
 - `cursor`：`cursor-agent -p --force --trust --approve-mcps --output-format text`；短提示词作为位置参数，长提示词走 stdin；启动入口优先解析到 `versions/<版本>/node.exe index.js`
 - `codebuddy`：`codebuddy -p -y --output-format text`；项目有 `.mcp.json` 时自动加 `--mcp-config`
 - `qianwen`：`qwen -y --approval-mode yolo -o text`；项目有 `.mcp.json` 时自动加 `--mcp-config`
@@ -73,7 +74,8 @@ CLI 启动器解析、健康探测、项目根路径、失败回退都由系统�
 ## 六、文件清单
 
 - `多Agent协作创建与监控向导.html`：主向导（fetch/SSE + 文件回退 + 自动拉起 + CLI 健康徽章）
-- `bridge_server.js`：HTTP+SSE 服务（v6，零 npm 依赖）
+- `bridge_server.js`：HTTP+SSE 服务（v10，零 npm 依赖）
+- `windows_job.js` 在 Windows 上用系统 PowerShell 创建作业对象。请与桥接服务一起部署。若初始化失败，任务停止并报告错误。
 - `bridge_upgrade.js`：版本检查、旧进程安全替换与无窗口升级
 - `auto_bridge_daemon.js`：常驻守护（v2，HTTP 健康/版本检查、挂起恢复、日志轮转）
 - `install_autostart.bat`：一次性安装（开机自启 + 协议注册 + 立即启动守护）
