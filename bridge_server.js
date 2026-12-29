@@ -400,7 +400,13 @@ function runAgent(req) {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: !!launch.shell,
-        env: Object.assign({}, process.env, { NO_COLOR: '1', FORCE_COLOR: '0', CI: '1' })
+        env: Object.assign({}, process.env, {
+          NO_COLOR: '1',
+          FORCE_COLOR: '0',
+          CI: '1',
+          // Do not leave MSBuild worker nodes behind after a dispatched task.
+          MSBUILDDISABLENODEREUSE: '1'
+        })
       });
     } catch (e) {
       if (promptFile) { try { fs.unlinkSync(promptFile); } catch (_) {} }

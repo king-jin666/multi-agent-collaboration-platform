@@ -2119,13 +2119,15 @@ test('cli dispatch uses configured timeout and stays single-task', async t => {
   const outcome = await evaluate(client, `({
     defaultTimeout: executeTimeoutSec({ config: {} }),
     configuredTimeout: executeTimeoutSec({ config: { executeTimeoutSec: 420 } }),
-    chainNote: cliContinueNote('codex')
+    chainNote: cliContinueNote('codex'),
+    buildConcurrencyGuard: document.documentElement.innerHTML.includes('--maxcpucount:4')
   })`);
 
   assert.deepEqual(outcome, {
-    defaultTimeout: 300,
+    defaultTimeout: 900,
     configuredTimeout: 420,
     chainNote: '',
+    buildConcurrencyGuard: true,
   });
 });
 

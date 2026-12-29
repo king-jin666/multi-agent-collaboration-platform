@@ -683,7 +683,7 @@ function projectCompletionState(wb, verification){
 }
 function executeTimeoutSec(wb){
   const n=Number(wb&&wb.config&&wb.config.executeTimeoutSec);
-  return Number.isFinite(n)&&n>=30&&n<=1800?Math.floor(n):300;
+  return Number.isFinite(n)&&n>=30&&n<=1800?Math.floor(n):900;
 }
 const SCHED_DEFAULTS={bridgeWaitMs:2000,leaseMinutes:5,heartbeatMs:30000,staleAfterMs:5*60*1000,recoveryCooldownMs:30*60*1000,dispatchCooldownMs:30000};
 const INITIAL_VERSION='V1.0.0.0';
@@ -5696,8 +5696,8 @@ function renderWorkPanels(){
   if(!wb.agents.agents) wb.agents.agents=[];
   if(!wb.agents.assignment) wb.agents.assignment={};
   if(!wb.states) wb.states={};
-  if(!wb.config) wb.config={projectName:App.projName||'项目',constraints:{},goals:[],executeTimeoutSec:300};
-  if(wb.config&&wb.config.executeTimeoutSec===undefined) wb.config.executeTimeoutSec=300;
+  if(!wb.config) wb.config={projectName:App.projName||'项目',constraints:{},goals:[],executeTimeoutSec:900};
+  if(wb.config&&wb.config.executeTimeoutSec===undefined) wb.config.executeTimeoutSec=900;
   if(!wb.confirmQueue) wb.confirmQueue=[];
   const isMaintWb=(wb.config.projectType==='maintain');
   const mlBtn=$('btnMaintLog'); if(mlBtn) mlBtn.classList.toggle('hidden',!isMaintWb);
@@ -6666,7 +6666,7 @@ async function dispatchExecuteCore(taskId, agentId, opts){
   }catch(e){}
   const repairText=repairInstructionText(taskId);
   const repairPrompt=repairText?'\n\n'+repairText:'';
-  const prompt='你是任务 '+taskId+' 的执行 Agent（agentId='+agentId+'）。当前目录就是项目根。\n\n请按协作约定执行以下任务单：\n\n'+card+repairPrompt+'\n\n执行要求：\n0. 全自动执行模式：不得向用户索要确认、不得等待人工输入；命名/结构/依赖/实现方案/构建或测试失败等常规问题一律自行决策并继续，把决定写入 state 日志；\n0.1 技术方案：以项目根 需求文档.md、AGENTS.md §0.1 与设计方案/开发方案的结论为准；不得擅自更换语言/框架/UI 库，不得并行维护第二套骨架；确需变更必须先按第 5 条 need_confirm；\n0.2 先读取任务单指定的 Skill。需要收集/评审需求时读 requirements-writing；方案、架构、接口、数据模型、ADR、WBS 与计划读 development-plan；实现、评审、测试、验收和发布读 development-delivery。\n1. 先读 Agents/WorkFolder/AGENTS.md 了解协作约定与禁止改动区；\n2. 在 ProjectSource/ 工作：常规模式用分支 feat/'+taskId+'，快速模式（config.json quickMode=true）直接顺序提交主分支；无 git remote 时只做本地提交、不要尝试 push，汇报写“无远端，仅本地提交”，禁止写“无法执行远端推送”；\n3. 完成后在 .workspace/exchange/handoff/'+taskId+'.md 写交接单（含 commit 哈希、改动摘要、自测结果；快速模式非测试任务可省略）；构建、Release 打包与启动冒烟只在工程骨架和最终交付任务做，其他任务复用已验证产物；\n3.1 测试任务写轻量 .workspace/exchange/results/'+taskId+'.md，明确总数/通过/失败/跳过/通过率/结论即可，不必逐例表格；默认只跑定向用例（config.testScope=full 才全量回归），失败回流只重测失败用例、达到 fixRound 上限转人工；只有 0 失败、0 跳过、100% 通过才可完成；\n3.2 本次 CLI 派发只执行当前任务。完成本任务后立即结束本次调用，不得自动领取后续任务。\n4. 只有任务真实完成后才更新 .workspace/state/'+agentId+'.json（status=done、currentTask='+taskId+'、log 记录）；“未能/无法/只读/权限拒绝”必须报告 failed 或 blocked；无远端时仅本地提交属正常环境状态，不按失败上报；\n'+cliContinueNote(agentId)+'\n5. 仅当必须人工决策（不可逆/高风险操作或需求歧义）时：不执行该操作，把 state 置为 need_confirm 并写 needsConfirm{taskId, agent, question, options, reason, impact}，然后停止等待 .workspace/confirm/'+taskId+'.json，读取 decision 后继续。\n最后用 2~4 句话汇报：做了什么、产出位置、自测结果。'+resumeNote+maintPrompt;
+  const prompt='你是任务 '+taskId+' 的执行 Agent（agentId='+agentId+'）。当前目录就是项目根。\n\n请按协作约定执行以下任务单：\n\n'+card+repairPrompt+'\n\n执行要求：\n0. 全自动执行模式：不得向用户索要确认、不得等待人工输入；命名/结构/依赖/实现方案/构建或测试失败等常规问题一律自行决策并继续，把决定写入 state 日志；\n0.1 技术方案：以项目根 需求文档.md、AGENTS.md §0.1 与设计方案/开发方案的结论为准；不得擅自更换语言/框架/UI 库，不得并行维护第二套骨架；确需变更必须先按第 5 条 need_confirm；\n0.2 先读取任务单指定的 Skill。需要收集/评审需求时读 requirements-writing；方案、架构、接口、数据模型、ADR、WBS 与计划读 development-plan；实现、评审、测试、验收和发布读 development-delivery。\n0.3 Windows 高核机器上执行 .NET 构建或测试时，必须限制 MSBuild 并发，例如使用 dotnet build --maxcpucount:4 或 dotnet test --maxcpucount:4；不要启动并行构建命令。\n1. 先读 Agents/WorkFolder/AGENTS.md 了解协作约定与禁止改动区；\n2. 在 ProjectSource/ 工作：常规模式用分支 feat/'+taskId+'，快速模式（config.json quickMode=true）直接顺序提交主分支；无 git remote 时只做本地提交、不要尝试 push，汇报写“无远端，仅本地提交”，禁止写“无法执行远端推送”；\n3. 完成后在 .workspace/exchange/handoff/'+taskId+'.md 写交接单（含 commit 哈希、改动摘要、自测结果；快速模式非测试任务可省略）；构建、Release 打包与启动冒烟只在工程骨架和最终交付任务做，其他任务复用已验证产物；\n3.1 测试任务写轻量 .workspace/exchange/results/'+taskId+'.md，明确总数/通过/失败/跳过/通过率/结论即可，不必逐例表格；默认只跑定向用例（config.testScope=full 才全量回归），失败回流只重测失败用例、达到 fixRound 上限转人工；只有 0 失败、0 跳过、100% 通过才可完成；\n3.2 本次 CLI 派发只执行当前任务。完成本任务后立即结束本次调用，不得自动领取后续任务。\n4. 只有任务真实完成后才更新 .workspace/state/'+agentId+'.json（status=done、currentTask='+taskId+'、log 记录）；“未能/无法/只读/权限拒绝”必须报告 failed 或 blocked；无远端时仅本地提交属正常环境状态，不按失败上报；\n'+cliContinueNote(agentId)+'\n5. 仅当必须人工决策（不可逆/高风险操作或需求歧义）时：不执行该操作，把 state 置为 need_confirm 并写 needsConfirm{taskId, agent, question, options, reason, impact}，然后停止等待 .workspace/confirm/'+taskId+'.json，读取 decision 后继续。\n最后用 2~4 句话汇报：做了什么、产出位置、自测结果。'+resumeNote+maintPrompt;
   const finalPrompt=prompt;
   await writeTaskState(taskId,{status:'dispatched', agent:agentId, mode:'execute', dispatchedAt:new Date().toISOString(), note:'已派发（CLI 自动执行）'});
   toast('已派发 '+taskId+' → '+agentNameById(agentId)+' 自动执行中…',true);

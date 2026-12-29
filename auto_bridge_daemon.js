@@ -25,6 +25,7 @@ const PIDFILE = path.join(DIR, 'daemon.pid');
 const POLL_MS = 2000;
 const SPAWN_COOLDOWN_MS = 8000;
 const KILL_COOLDOWN_MS = 45000;
+const HEALTH_TIMEOUT_MS = 10000;
 const SELF_MTIME = fs.statSync(__filename).mtimeMs;
 
 let lastSpawnAt = 0;
@@ -184,7 +185,9 @@ function restartSelfIfSourceChanged() {
 async function ensure() {
   if (restartSelfIfSourceChanged()) return;
   const targetVersion = Math.max(MIN_VERSION, bridgeSourceVersion());
-  const h = await health(3000);
+  // A cold .NET/WPF build can briefly starve the machine while the bridge is
+  // still healthy. Give the health request enough time before killing it.
+  const h = await health(HEALTH_TIMEOUT_MS);
   if (h.up && h.info && Number(h.info.version) >= targetVersion) {
     if (badHealth) log('bridge healthy again v' + h.info.version);
     badHealth = 0;
