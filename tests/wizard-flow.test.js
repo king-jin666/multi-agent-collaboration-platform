@@ -1122,8 +1122,11 @@ test('automatic recovery asks the main agent before reassigning an unproven fail
     };
     window.__recoveryLog = null;
     window.__recoveryMainCalls = 0;
-    fsReadJson = async () => ({ attempts: 0, lastAt: '' });
+    fsReadJson = async (_dh,rel) => rel.endsWith('/agents.json') ? structuredClone(App.wb.agents) : { attempts: 0, lastAt: '' };
     fsReadText = async () => '';
+    fsWriteText = async (_dh,rel,text) => {
+      if(rel.endsWith('/inbox/T1.md')) window.__recoveryCard=text;
+    };
     fsWriteJson = async (_dh, rel, value) => {
       if (rel.indexOf('/recovery/T1.json') >= 0) window.__recoveryLog = value;
     };
@@ -1139,6 +1142,7 @@ test('automatic recovery asks the main agent before reassigning an unproven fail
     return {
       result,
       mainCalls: window.__recoveryMainCalls,
+      stamped: window.__recoveryCard?.includes('agentId = codex'),
       assignment: App.wb.agents.assignment.T1,
       recoveryAction: window.__recoveryLog && window.__recoveryLog.action,
       recoveryTarget: window.__recoveryLog && window.__recoveryLog.targetAgent
@@ -1148,6 +1152,7 @@ test('automatic recovery asks the main agent before reassigning an unproven fail
   assert.deepEqual(outcome, {
     result: { handled: true, action: 'reassign', agent: 'codex' },
     mainCalls: 1,
+    stamped: true,
     assignment: 'codex',
     recoveryAction: 'reassign',
     recoveryTarget: 'codex',
@@ -1343,6 +1348,81 @@ test('GUI task clipboard contains only the task card for non-MCP agents', async 
     hasReplyInstruction: false,
     correctedAgent: true,
     removedOldAgent: true,
+  });
+
+  await t.test('manual T22 dispatch persists the chosen owner and respects real claims', async () => {
+    const result = await evaluate(client, `(async()=>{
+      $('app').innerHTML=$('tpl-work').innerHTML;
+      const agents={agents:[{id:'cursor',name:'Cursor'},{id:'claude',name:'Claude Code'}],assignment:{T22:'cursor'}};
+      const now=new Date().toISOString();
+      const card={agent:'cursor',status:'dispatched',mode:'card',claimedBy:'cursor',note:'已派发任务卡（GUI）',
+        dispatchedAt:now,startedAt:now,updatedAt:now,leaseUntil:new Date(Date.now()+300000).toISOString()};
+      const wb=App.wb={agents,wbs:{tasks:[{id:'T22',name:'界面',deps:[]}]},config:{},results:{},
+        states:{cursor:{status:'working',currentTask:'T22',updatedAt:'2020-01-01'}},taskStates:{T22:card}};
+      const files={[WF('agents.json')]:JSON.stringify(agents),[WF('state/task/T22.json')]:JSON.stringify(card),
+        [WF('exchange/inbox/T22.md')]:'- 负责Agent：Cursor（agentId = cursor）\\n5. 汇报：同步更新 .workspace/state/cursor.json'};
+      App.projDir={}; App.autoDispatch=false; App.running=false; App.http.online=true; App.http.outdated=false;
+      App.detected={cursor:{kind:'cli',installed:true},claude:{kind:'cli',installed:true}};
+      fsReadText=async(d,p)=>files[p]; fsWriteText=async(d,p,v)=>{files[p]=v;};
+      ensureWorkDir=async()=>'F:/test'; waitForHttpBridgeReady=async()=>true; updateGraphData=()=>{};
+      const calls=[],errors=[];
+      toastAlert=(msg,detail)=>{if(msg.includes('派发异常')) errors.push(detail);};
+      bridgeCall=async(a,m,p)=>{calls.push(a);return {busy:true,error:'busy'};};
+      const choose=async()=>{
+        await openDispatch('T22');
+        const sel=$('dpAgent');sel.value='claude';sel.onchange();await $('dpGo').onclick();
+      };
+      await choose();
+      const rolledBack=(await fsReadJson(null,WF('agents.json'))).assignment.T22==='cursor'&&
+        files[WF('exchange/inbox/T22.md')].includes('state/cursor.json');
+      const state=WF('state/task/T22.json');
+      files[state]=JSON.stringify({...card,mode:'execute'});
+      await choose();
+      files[state]=JSON.stringify({...card,dispatchedAt:new Date(Date.now()+2000).toISOString()});
+      await choose();
+      const attempts=calls.length;
+      files[state]=JSON.stringify(card);
+      let prompt,active;
+      bridgeCall=async(a,m,p)=>{
+        calls.push(a);prompt=p;
+        active=['cursor','claude'].map(id=>displayAgentState(wb,id).currentTask);
+        return {ok:true,result:'ok'};
+      };
+      await choose();
+      const owner=document.querySelector('#taskList .ag-chip')?.textContent;
+      const groups=[...document.querySelectorAll('#agentList .agent-card')].map(el=>!!el.querySelector('.ag-chip'));
+      wb.agents=await fsReadJson(null,WF('agents.json'));
+      await openDispatch('T22');
+      const quotaFallback=isCliExecutionFailure('Agent 无输出: Weekly usage limit reached.');
+      return {errors,rolledBack,attempts,calls,owner,groups,next:$('dpAgent').value,active,quotaFallback,
+        saved:wb.agents.assignment.T22,record:JSON.parse(files[state]).agent,
+        correct:[prompt,files[WF('exchange/inbox/T22.md')]].every(x=>x&&x.includes('agentId = claude')&&
+          x.includes('state/claude.json')&&!x.includes('state/cursor.json'))};
+    })()`);
+    assert.deepEqual(result,{errors:[],rolledBack:true,attempts:1,calls:['claude','claude'],owner:'Claude Code',
+      groups:[false,true],next:'claude',saved:'claude',record:'claude',correct:true,active:['','T22'],quotaFallback:false});
+    const gui=await evaluate(client,`(async()=>{
+      $('dpCancel').click();
+      const state=WF('state/task/T22.json'),wb=App.wb;
+      const write=fsWriteText;
+      fsWriteText=async(d,p,v)=>{if(p===state) throw Error('read only');await write(d,p,v);};
+      await dispatchExecute('T22','cursor');
+      const restored=(await fsReadJson(null,WF('agents.json'))).assignment.T22;
+      fsWriteText=write;
+      App.detected.cursor.kind='gui';wb.config.executionPolicy='mixed';
+      ensureGuiRoot=async()=>'F:/test';
+      bridgeCall=async()=>({ok:true});
+      navigator.clipboard.writeText=async()=>{throw Error('Document is not focused');};
+      document.hasFocus=()=>true;
+      await openDispatch('T22');
+      $('dpAgent').value='cursor';$('dpAgent').onchange();
+      await $('dpGo').onclick();
+      const ds=await fsReadJson(null,state);
+      const copy=document.querySelector('[data-manual-agent="cursor"] button');
+      return {restored,owner:wb.agents.assignment.T22,pending:pendingGuiCard(ds),claimed:ds.claimedBy,
+        manualCopy:!!copy?.textContent.includes('点击复制'),label:document.querySelector('#taskList .ag-chip').textContent};
+    })()`);
+    assert.deepEqual(gui,{restored:'claude',owner:'cursor',pending:true,claimed:'',manualCopy:true,label:'Cursor'});
   });
 });
 
